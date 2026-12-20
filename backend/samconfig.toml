@@ -1,0 +1,15 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "recallix-dev"
+resolve_s3 = true
+s3_prefix = "recallix-dev"
+region = "ap-southeast-2"
+profile = "recallix-new"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "GenerationModelArn=\"\" GenerationFoundationModelArn=\"\""
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-southeast-2"

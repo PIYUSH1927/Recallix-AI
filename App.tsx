@@ -36,11 +36,10 @@ import ReactNativeBlobUtil from 'react-native-blob-util';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Capture, type Draft } from './src/Capture';
 import { Profile, ProfileSettings } from './src/Profile';
-import { Ask, Home, Library, MemoryList, Timeline } from './src/Screens';
+import { Ask, Home, Library, Timeline } from './src/Screens';
 import {
   dateLabel,
   defaultReminderTime,
-  retrieve,
   safeUrl,
   type Asset,
   type Kind,
@@ -110,6 +109,12 @@ function Workspace({
     'loading',
   );
   const [busy, setBusy] = useState(false);
+  const [savedAt, setSavedAt] = useState<number>();
+  useEffect(() => {
+    if (savedAt === undefined) return;
+    const timeout = setTimeout(() => setSavedAt(undefined), 1800);
+    return () => clearTimeout(timeout);
+  }, [savedAt]);
   const [inbox, setInbox] = useState<SharedItem[]>([]);
   const { count, opened, setOpened, scheduleError } = useReminders(
     memories,
@@ -254,15 +259,20 @@ function Workspace({
           createdAt: now,
           updatedAt: now,
         };
-    let saved: Memory | undefined;
     await update(async current => {
-      saved = await library.save(memory, selected);
+      const saved = await library.save(memory, selected);
       return [saved, ...current.filter(item => item.id !== memory.id)].sort(
         (a, b) => b.createdAt - a.createdAt,
       );
     });
     if (!session.demoMemories) await removeAttachment(memory);
-    if (saved) open(saved);
+    if (selected) {
+      open(memory);
+    } else {
+      setTab('Home');
+      setOverlay(undefined);
+      setSavedAt(Date.now());
+    }
   }
 
   function favorite(memory: Memory) {
@@ -369,6 +379,17 @@ function Workspace({
             />
           )}
         </View>
+        {!overlay && tab === 'Home' && savedAt !== undefined && (
+          <View pointerEvents="none" style={style.savedBanner}>
+            <Text
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+              style={style.savedText}
+            >
+              Memory saved
+            </Text>
+          </View>
+        )}
         {status === 'loading' && (
           <View style={style.center}>
             <ActivityIndicator
@@ -412,8 +433,9 @@ function Workspace({
             {tab === 'Memories' && <Library {...shared} />}
             {tab === 'Profile' && (
               <Profile
-                account={session.account}
-                demo={!!session.demoMemories}
+                session={session}
+                memories={memories}
+                onRefresh={load}
                 onSignOut={onSignOut}
                 openSettings={() => setOverlay({ screen: 'settings' })}
               />
@@ -427,18 +449,60 @@ function Workspace({
           <View
             style={[style.safe, (overlay || tab !== 'Ask') && style.hidden]}
           >
-            <Ask {...shared} />
+            <Ask
+              memories={memories}
+              ask={library.ask}
+              openSource={id => {
+                library
+                  .get(id)
+                  .then(memory => {
+                    const current = records.current.find(
+                      item => item.id === id,
+                    );
+                    if (current && current.updatedAt > memory.updatedAt) {
+                      open(current);
+                      return;
+                    }
+                    const next = [
+                      memory,
+                      ...records.current.filter(item => item.id !== id),
+                    ].sort((a, b) => b.createdAt - a.createdAt);
+                    records.current = next;
+                    setMemories(next);
+                    open(memory);
+                  })
+                  .catch(() =>
+                    Alert.alert(
+                      'Could not open source',
+                      'This memory may have been removed.',
+                    ),
+                  );
+              }}
+            />
           </View>
         )}
         {status === 'ready' && overlay && overlay.screen !== 'capture' && (
-          <ScrollView style={style.safe} contentContainerStyle={style.content}>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            style={style.safe}
+            contentContainerStyle={style.content}
+          >
             {overlay?.screen === 'detail' && selected && (
               <Detail
                 key={selected.id}
                 memory={selected}
                 library={library}
-                memories={memories}
-                open={open}
+                onIndexed={item => {
+                  const current = records.current.find(
+                    memory => memory.id === item.id,
+                  );
+                  if (!current || current.updatedAt > item.updatedAt) return;
+                  const next = records.current.map(memory =>
+                    memory.id === item.id ? item : memory,
+                  );
+                  records.current = next;
+                  setMemories(next);
+                }}
                 busy={busy}
                 edit={() =>
                   setOverlay({
@@ -450,12 +514,7 @@ function Workspace({
                 remove={() => remove(selected)}
               />
             )}
-            {overlay?.screen === 'settings' && (
-              <ProfileSettings
-                memoryCount={memories.length}
-                demo={!!session.demoMemories}
-              />
-            )}{' '}
+            {overlay?.screen === 'settings' && <ProfileSettings />}
           </ScrollView>
         )}
         {!overlay && status === 'ready' && (
@@ -497,27 +556,62 @@ function Workspace({
 function Detail({
   memory,
   library,
-  memories,
-  open,
+  onIndexed,
   edit,
   remove,
   busy,
 }: {
   memory: Memory;
   library: CloudLibrary;
-  memories: Memory[];
-  open: (memory: Memory) => void;
+  onIndexed: (memory: Memory) => void;
   edit: () => void;
   remove: () => void;
   busy: boolean;
 }) {
-  const related = retrieve(
-    memories.filter(item => item.id !== memory.id),
-    memory.title + ' ' + memory.body.slice(0, 300),
-  ).slice(0, 3);
   const url = memory.url && safeUrl(memory.url);
   const [imageUrl, setImageUrl] = useState('');
   const [opening, setOpening] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const onIndexedRef = useRef(onIndexed);
+  onIndexedRef.current = onIndexed;
+  useEffect(() => {
+    let active = true;
+    const refresh = () =>
+      library
+        .get(memory.id)
+        .then(current => {
+          if (
+            active &&
+            current.updatedAt === memory.updatedAt &&
+            current.indexStatus !== memory.indexStatus
+          )
+            onIndexedRef.current(current);
+        })
+        .catch(() => undefined);
+    refresh();
+    const timer =
+      memory.indexStatus === 'processing'
+        ? setInterval(refresh, 5000)
+        : undefined;
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [library, memory.id, memory.updatedAt, memory.indexStatus]);
+  async function reindex() {
+    if (!library.reindex || indexing) return;
+    setIndexing(true);
+    try {
+      onIndexedRef.current(await library.reindex(memory.id));
+    } catch {
+      Alert.alert(
+        'Could not start indexing',
+        'Check your connection and try again.',
+      );
+    } finally {
+      setIndexing(false);
+    }
+  }
   useEffect(() => {
     let active = true;
     if (
@@ -609,6 +703,32 @@ function Detail({
           </Text>
         </View>
       )}
+      {!!library.reindex && (
+        <View style={style.detailTitle}>
+          <Text style={ui.caption}>
+            {memory.indexStatus === 'ready'
+              ? 'Ready for Ask'
+              : memory.indexStatus === 'limited'
+              ? 'Ready for Ask · Some attachment text could not be extracted'
+              : memory.indexStatus === 'processing'
+              ? 'Preparing this memory for Ask…'
+              : memory.indexStatus === 'failed'
+              ? 'Indexing failed'
+              : 'This memory has not been indexed yet'}
+          </Text>
+          {(!memory.indexStatus ||
+            memory.indexStatus === 'failed' ||
+            (memory.indexStatus === 'processing' &&
+              Date.now() - memory.updatedAt > 40 * 60 * 1000)) && (
+            <Action
+              secondary
+              label={indexing ? 'Starting…' : 'Index this memory'}
+              onPress={reindex}
+              disabled={indexing || busy}
+            />
+          )}
+        </View>
+      )}
       {!!memory.body && (
         <Text selectable style={style.body}>
           {memory.body}
@@ -645,12 +765,6 @@ function Detail({
         <Action label="Edit memory" onPress={edit} disabled={busy} />
         <Action secondary label="Delete" onPress={remove} disabled={busy} />
       </View>
-      {!!related.length && (
-        <View style={style.stack}>
-          <Text style={ui.memoryTitle}>Related memories</Text>
-          <MemoryList memories={related} open={open} />
-        </View>
-      )}
     </View>
   );
 }
@@ -732,6 +846,17 @@ export default function App() {
 const style = StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.bg },
   hidden: { display: 'none' },
+  savedBanner: {
+    position: 'absolute',
+    top: 62,
+    zIndex: 1,
+    alignSelf: 'center',
+    backgroundColor: color.green,
+    borderRadius: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+  },
+  savedText: { color: color.white, fontSize: 14, fontWeight: '700' },
   reminderBadge: {
     position: 'absolute',
     right: -4,

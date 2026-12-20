@@ -57,7 +57,19 @@ react {
 /**
  * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
  */
-def enableProguardInReleaseBuilds = false
+def enableProguardInReleaseBuilds = true
+
+// Supply these values through the user-level Gradle properties or environment.
+def releaseSigning = [
+    storeFile: providers.gradleProperty("RECALLIX_RELEASE_STORE_FILE").orElse(providers.environmentVariable("RECALLIX_RELEASE_STORE_FILE")).orNull,
+    storePassword: providers.gradleProperty("RECALLIX_RELEASE_STORE_PASSWORD").orElse(providers.environmentVariable("RECALLIX_RELEASE_STORE_PASSWORD")).orNull,
+    keyAlias: providers.gradleProperty("RECALLIX_RELEASE_KEY_ALIAS").orElse(providers.environmentVariable("RECALLIX_RELEASE_KEY_ALIAS")).orNull,
+    keyPassword: providers.gradleProperty("RECALLIX_RELEASE_KEY_PASSWORD").orElse(providers.environmentVariable("RECALLIX_RELEASE_KEY_PASSWORD")).orNull
+]
+def hasReleaseSigning = releaseSigning.values().every { it }
+if (releaseSigning.values().any { it } && !hasReleaseSigning) {
+    throw new GradleException("Provide all four RECALLIX_RELEASE signing properties.")
+}
 
 /**
  * The preferred build flavor of JavaScriptCore (JSC)
@@ -92,14 +104,25 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseSigning.storeFile)
+                storePassword releaseSigning.storePassword
+                keyAlias releaseSigning.keyAlias
+                keyPassword releaseSigning.keyPassword
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Configure release credentials for store distribution.
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled enableProguardInReleaseBuilds
+            shrinkResources enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }

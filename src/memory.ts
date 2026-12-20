@@ -21,6 +21,7 @@ export type Memory = {
   favorite: boolean;
   reminder?: string;
   reminderTime?: string;
+  indexStatus?: 'processing' | 'ready' | 'limited' | 'failed';
   url?: string;
   asset?: Asset;
 };

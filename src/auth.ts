@@ -190,6 +190,18 @@ export async function discardDemoAttachment(asset?: Asset) {
   }
 }
 
+export async function changePassword(
+  session: Session,
+  current: string,
+  replacement: string,
+) {
+  await cognito('ChangePassword', {
+    AccessToken: await session.getAccessToken(),
+    PreviousPassword: current,
+    ProposedPassword: replacement,
+  });
+}
+
 async function refresh(refreshToken: string) {
   const result = await cognito<{ AuthenticationResult: Tokens }>(
     'InitiateAuth',

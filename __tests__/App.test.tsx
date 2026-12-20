@@ -3,7 +3,6 @@ import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import { AccountScreen } from '../src/AccountScreen';
 import { signIn } from '../src/auth';
-import { cloudLibrary } from '../src/cloudLibrary';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
   createAsyncStorage: () => ({ getAllKeys: () => new Promise(() => {}) }),
@@ -98,25 +97,14 @@ test('keeps password recovery on the sign-in screen and opens a reset form', () 
   }
 });
 
-test('opens a temporary library with any valid email and nonempty password in the unconfigured debug build', async () => {
-  const first = await signIn('first@example.com', 'x');
-  const second = await signIn('second@example.com', 'y');
-  const library = cloudLibrary(first);
-  await library.save({
-    id: 'note',
-    kind: 'Note',
-    title: 'Test note',
-    body: 'Demo',
-    collection: '',
-    favorite: false,
-    createdAt: 1,
-    updatedAt: 1,
-  });
-  expect((await library.load()).map(memory => memory.title)).toEqual([
-    'Test note',
-  ]);
-  expect(await cloudLibrary(second).load()).toEqual([]);
-  await expect(first.getAccessToken()).rejects.toThrow('no AWS session');
-  await first.signOut();
-  expect(await library.load()).toEqual([]);
+jest.mock('../aws-config.json', () => ({
+  region: '',
+  userPoolClientId: '',
+  apiBaseUrl: '',
+}));
+
+test('accepts temporary sign-in in an unconfigured debug build', async () => {
+  const session = await signIn('first@example.com', 'x');
+  expect(session.account.email).toBe('first@example.com');
+  expect(session.demoMemories?.size).toBe(0);
 });

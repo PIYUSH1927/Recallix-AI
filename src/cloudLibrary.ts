@@ -3,10 +3,22 @@ import config from '../aws-config.json';
 import { discardDemoAttachment, type Session } from './auth';
 import type { Memory } from './memory';
 
+export type CloudAnswer = {
+  answer: string;
+  sources: { number: number; id: string; title: string; excerpt: string }[];
+};
+
 export function cloudLibrary(session: Session) {
   const demo = session.demoMemories;
   if (demo)
     return {
+      ask: undefined,
+      reindex: undefined,
+      async get(id: string) {
+        const item = demo.get(id);
+        if (!item) throw new Error('Memory not found.');
+        return item;
+      },
       async load() {
         return [...demo.values()].sort((a, b) => b.createdAt - a.createdAt);
       },
@@ -53,6 +65,18 @@ export function cloudLibrary(session: Session) {
   }
 
   return {
+    ask(question: string, history: { question: string }[]) {
+      return request<CloudAnswer>('/ask', 'POST', { question, history });
+    },
+    get(id: string) {
+      return request<Memory>('/memories/' + encodeURIComponent(id));
+    },
+    reindex(id: string) {
+      return request<Memory>(
+        '/memories/' + encodeURIComponent(id) + '/reindex',
+        'POST',
+      );
+    },
     async load() {
       const memories: Memory[] = [];
       let cursor: string | undefined;

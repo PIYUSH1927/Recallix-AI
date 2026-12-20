@@ -11,7 +11,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   authError,
-  canUseDemoSignIn,
   needsVerification,
   requestReset,
   resendVerification,
@@ -170,12 +169,6 @@ export function AccountScreen({
               {title}
             </Text>
             <Text style={style.body}>{description}</Text>
-            {screen === 'signIn' && canUseDemoSignIn && (
-              <Text style={style.body}>
-                Test sign-in accepts any valid email and any nonempty password.
-                Test memories last until you sign out or restart the app.
-              </Text>
-            )}
           </View>
           {screen === 'signUp' && (
             <Field

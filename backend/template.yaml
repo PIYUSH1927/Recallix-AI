@@ -1,6 +1,21 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
+Parameters:
+  GenerationModelArn:
+    Type: String
+    Default: ''
+    Description: An in-region Bedrock generation model ARN supporting Converse. Leave blank to deploy ingestion without answer generation.
+  GenerationFoundationModelArn:
+    Type: String
+    Default: ''
+    Description: Optional foundation-model ARN pattern required by a Bedrock inference profile.
+
+Conditions:
+  HasGenerationModel: !Not [!Equals [!Ref GenerationModelArn, '']]
+  HasGenerationFoundation:
+    !Not [!Equals [!Ref GenerationFoundationModelArn, '']]
+
 Resources:
   Accounts:
     Type: AWS::Cognito::UserPool
@@ -46,6 +61,8 @@ Resources:
     UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
       AttributeDefinitions:
         - AttributeName: owner
           AttributeType: S
@@ -63,6 +80,12 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTemporaryTranscripts
+            Prefix: ai-transcripts/
+            Status: Enabled
+            ExpirationInDays: 1
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -72,17 +95,149 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VectorBucketName: !Sub 'recallix-${AWS::AccountId}-${AWS::Region}-${AWS::StackName}'
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+      IndexName: recallix-memories
+      DataType: float32
+      Dimension: 256
+      DistanceMetric: cosine
+      MetadataConfiguration:
+        NonFilterableMetadataKeys: [excerpt]
+  FailedIndexJobs:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+  IndexJobs:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 720
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FailedIndexJobs.Arn
+        maxReceiveCount: 4
+  IndexDispatch:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: ingestion.stream
+      Runtime: nodejs22.x
+      Timeout: 30
+      Environment:
+        Variables:
+          INDEX_QUEUE_URL: !Ref IndexJobs
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                [
+                  dynamodb:DescribeStream,
+                  dynamodb:GetRecords,
+                  dynamodb:GetShardIterator,
+                ]
+              Resource: !GetAtt MemoryTable.StreamArn
+            - Effect: Allow
+              Action: dynamodb:ListStreams
+              Resource: !Sub '${MemoryTable.Arn}/stream/*'
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: [!GetAtt IndexJobs.Arn, !GetAtt FailedIndexJobs.Arn]
+      Events:
+        MemoryChanges:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt MemoryTable.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 1
+            MaximumRetryAttempts: 5
+            DestinationConfig:
+              OnFailure:
+                Type: SQS
+                Destination: !GetAtt FailedIndexJobs.Arn
+  IndexWorker:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: ingestion.worker
+      Runtime: nodejs22.x
+      Timeout: 120
+      Environment:
+        Variables:
+          MEMORIES_TABLE: !Ref MemoryTable
+          ATTACHMENTS_BUCKET: !Ref Attachments
+          INDEX_QUEUE_URL: !Ref IndexJobs
+          VECTOR_INDEX_ARN: !Ref VectorIndex
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt IndexJobs.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt IndexJobs.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt MemoryTable.Arn
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub '${Attachments.Arn}/users/*'
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+              Resource: !Sub '${Attachments.Arn}/ai-transcripts/*'
+            - Effect: Allow
+              Action: [s3vectors:PutVectors, s3vectors:DeleteVectors]
+              Resource: !Ref VectorIndex
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0'
+            - Effect: Allow
+              Action:
+                [
+                  textract:StartDocumentTextDetection,
+                  textract:GetDocumentTextDetection,
+                ]
+              Resource: '*'
+            - Effect: Allow
+              Action: transcribe:StartTranscriptionJob
+              Resource: '*'
+              Condition:
+                StringEquals:
+                  'transcribe:OutputBucketName': !Ref Attachments
+                StringLike:
+                  'transcribe:OutputKey': 'ai-transcripts/recallix-*.json'
+            - Effect: Allow
+              Action: transcribe:GetTranscriptionJob
+              Resource: !Sub 'arn:${AWS::Partition}:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/recallix-*'
+      Events:
+        Jobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IndexJobs.Arn
+            BatchSize: 1
+            ScalingConfig:
+              MaximumConcurrency: 4
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
   MemoryApi:
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: .
       Handler: handler.handler
       Runtime: nodejs22.x
-      Timeout: 15
+      Timeout: 28
       Environment:
         Variables:
           MEMORIES_TABLE: !Ref MemoryTable
           ATTACHMENTS_BUCKET: !Ref Attachments
+          VECTOR_INDEX_ARN: !Ref VectorIndex
+          GENERATION_MODEL: !Ref GenerationModelArn
       Policies:
         - Statement:
             - Effect: Allow
@@ -92,17 +247,54 @@ Resources:
                   dynamodb:PutItem,
                   dynamodb:DeleteItem,
                   dynamodb:Query,
+                  dynamodb:UpdateItem,
                 ]
               Resource: !GetAtt MemoryTable.Arn
             - Effect: Allow
               Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
               Resource: !Sub '${Attachments.Arn}/users/*'
+            - Effect: Allow
+              Action: [s3vectors:QueryVectors, s3vectors:GetVectors]
+              Resource: !Ref VectorIndex
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0'
+            - !If
+              - HasGenerationModel
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Ref GenerationModelArn
+                  - !If [
+                      HasGenerationFoundation,
+                      !Ref GenerationFoundationModelArn,
+                      !Ref 'AWS::NoValue',
+                    ]
+              - !Ref 'AWS::NoValue'
       Events:
+        Ask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /ask
+            Method: POST
+        Reindex:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /memories/{id}/reindex
+            Method: POST
         List:
           Type: HttpApi
           Properties:
             ApiId: !Ref Api
             Path: /memories
+            Method: GET
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /memories/{id}
             Method: GET
         Save:
           Type: HttpApi

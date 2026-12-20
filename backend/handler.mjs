@@ -6,6 +6,7 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import {
   DeleteObjectCommand,
@@ -15,6 +16,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { askInput, answerMemory } from './rag.mjs';
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
@@ -193,6 +195,7 @@ async function save(owner, id, data) {
     favorite: data.favorite,
     createdAt: current?.createdAt || now,
     updatedAt: now,
+    indexStatus: 'processing',
     url,
     reminder,
     reminderTime,
@@ -228,6 +231,52 @@ export async function handler(event) {
     if (id && !/^[a-z0-9-]{1,80}$/.test(id))
       return response(400, { message: 'Invalid memory ID.' });
     switch (event.routeKey) {
+      case 'POST /ask': {
+        const request = askInput(input(event));
+        if (!request)
+          return response(400, {
+            message: 'Enter a question up to 500 characters.',
+          });
+        if (!process.env.GENERATION_MODEL)
+          return response(503, {
+            message:
+              'Answers are unavailable until a Bedrock generation model is configured.',
+          });
+        return response(200, await answerMemory(owner, request, getMemory));
+      }
+      case 'POST /memories/{id}/reindex': {
+        const memory = await getMemory(owner, id);
+        if (!memory) return response(404, { message: 'Memory not found.' });
+        if (
+          memory.indexStatus === 'ready' ||
+          memory.indexStatus === 'limited' ||
+          (memory.indexStatus === 'processing' &&
+            memory.updatedAt > Date.now() - 40 * 60 * 1000)
+        )
+          return response(200, publicMemory(memory));
+        const updated = await db.send(
+          new UpdateCommand({
+            TableName: table,
+            Key: key(owner, id),
+            ReturnValues: 'ALL_NEW',
+            UpdateExpression:
+              'SET updatedAt = :revision, indexStatus = :status',
+            ConditionExpression: 'updatedAt = :previous',
+            ExpressionAttributeValues: {
+              ':revision': Math.max(memory.updatedAt + 1, Date.now()),
+              ':status': 'processing',
+              ':previous': memory.updatedAt,
+            },
+          }),
+        );
+        return response(200, publicMemory(updated.Attributes));
+      }
+      case 'GET /memories/{id}': {
+        const memory = await getMemory(owner, id);
+        return memory
+          ? response(200, publicMemory(memory))
+          : response(404, { message: 'Memory not found.' });
+      }
       case 'GET /memories': {
         const cursor = event.queryStringParameters?.cursor;
         if (cursor && !/^[a-z0-9-]{1,80}$/.test(cursor))

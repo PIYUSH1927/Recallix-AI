@@ -10,13 +10,14 @@ import {
 import {
   dateLabel,
   defaultReminderTime,
-  excerpt,
   kinds,
   retrieve,
   type Kind,
   type Memory,
 } from './memory';
-import { answerTurn, type Turn } from './conversation';
+import type { CloudAnswer, CloudLibrary } from './cloudLibrary';
+import { answerTurn } from './conversation';
+import { excerpt } from './memory';
 import {
   Chip,
   Empty,
@@ -241,16 +242,86 @@ export function Library({ memories, open }: Shared) {
   );
 }
 
-export function Ask({ memories, open }: Shared) {
+export function Ask({
+  memories,
+  ask,
+  openSource,
+}: {
+  memories: Memory[];
+  ask: CloudLibrary['ask'];
+  openSource: (id: string) => void;
+}) {
   const [question, setQuestion] = useState('');
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [turns, setTurns] = useState<
+    { question: string; topic?: string; cloud: CloudAnswer }[]
+  >([]);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const sending = useRef(false);
   const messages = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
-  function send() {
+  async function send() {
     const text = question.trim();
-    if (!text) return;
-    setTurns(current => [...current, answerTurn(memories, current, text)]);
-    setQuestion('');
+    if (!text || sending.current) return;
+    setError('');
+    if (!ask) {
+      const local = answerTurn(
+        memories,
+        turns.map(turn => ({
+          question: turn.question,
+          topic: turn.topic || turn.question,
+          ids: turn.cloud.sources.map(source => source.id),
+        })),
+        text,
+      );
+      const sources = local.ids.flatMap((id, index) => {
+        const memory = memories.find(item => item.id === id);
+        return memory
+          ? [
+              {
+                number: index + 1,
+                id,
+                title: memory.title,
+                excerpt: excerpt(memory, text),
+              },
+            ]
+          : [];
+      });
+      setTurns(current => [
+        ...current,
+        {
+          question: text,
+          topic: local.topic,
+          cloud: {
+            answer: sources.length
+              ? 'Matching memories'
+              : 'No matching memories found.',
+            sources,
+          },
+        },
+      ]);
+      setQuestion('');
+      return;
+    }
+    sending.current = true;
+    setPending(true);
+    try {
+      const cloud = await ask(
+        text,
+        turns.slice(-4).map(turn => ({ question: turn.question })),
+      );
+      setTurns(current => [...current, { question: text, cloud }]);
+      setQuestion('');
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : 'Could not get an answer. Try again.',
+      );
+    } finally {
+      sending.current = false;
+      setPending(false);
+    }
   }
 
   return (
@@ -260,9 +331,11 @@ export function Ask({ memories, open }: Shared) {
           <Pressable
             accessibilityRole="button"
             hitSlop={8}
+            disabled={pending}
             onPress={() => {
               setTurns([]);
               setQuestion('');
+              setError('');
             }}
           >
             <Text style={style.link}>New chat</Text>
@@ -288,9 +361,6 @@ export function Ask({ memories, open }: Shared) {
           </View>
         )}
         {turns.map((turn, index) => {
-          const sources = turn.ids
-            .map(id => memories.find(item => item.id === id))
-            .filter((item): item is Memory => !!item);
           return (
             <View key={index} style={style.section}>
               <View style={style.questionBubble}>
@@ -300,24 +370,23 @@ export function Ask({ memories, open }: Shared) {
               </View>
               <View style={style.reply}>
                 <Text style={ui.label}>Recallix</Text>
-                {!sources.length && (
-                  <Text style={style.paragraph}>
-                    I couldn’t find a saved source for that. Try a specific name
-                    or detail from your library.
+                {!!turn.cloud && (
+                  <Text selectable style={style.paragraph}>
+                    {turn.cloud.answer}
                   </Text>
                 )}
-                {sources.map((memory, sourceIndex) => (
-                  <View key={memory.id} style={style.result}>
+                {turn.cloud?.sources.map(source => (
+                  <View key={source.number} style={style.result}>
                     <Text selectable style={style.paragraph}>
-                      {excerpt(memory, turn.question)}
+                      {source.excerpt}
                     </Text>
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => open(memory)}
+                      onPress={() => openSource(source.id)}
                       style={style.source}
                     >
                       <Text style={style.link} numberOfLines={2}>
-                        {sourceIndex + 1}. {memory.title}
+                        {source.number}. {source.title}
                       </Text>
                       <Icon name="chevron" size={16} tint={color.green} />
                     </Pressable>
@@ -328,12 +397,21 @@ export function Ask({ memories, open }: Shared) {
           );
         })}
       </ScrollView>
+      {(pending || !!error) && (
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[style.paragraph, style.chatStatus]}
+        >
+          {pending ? 'Searching your memories…' : error}
+        </Text>
+      )}
       <View style={style.composer}>
         <TextInput
           accessibilityLabel="Your question"
           placeholder="Ask a question…"
           placeholderTextColor={color.muted}
           value={question}
+          editable={!pending}
           onChangeText={setQuestion}
           onSubmitEditing={send}
           returnKeyType="send"
@@ -343,8 +421,8 @@ export function Ask({ memories, open }: Shared) {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Send message"
-          accessibilityState={{ disabled: !question.trim() }}
-          disabled={!question.trim()}
+          accessibilityState={{ disabled: pending || !question.trim() }}
+          disabled={pending || !question.trim()}
           onPress={send}
           style={[style.send, !question.trim() && ui.pressed]}
         >
@@ -604,6 +682,7 @@ const style = StyleSheet.create({
   },
   questionText: { color: color.white, fontSize: 15, lineHeight: 22 },
   reply: { gap: 8, alignItems: 'stretch' },
+  chatStatus: { paddingHorizontal: 20 },
   composer: {
     flexDirection: 'row',
     alignItems: 'center',
