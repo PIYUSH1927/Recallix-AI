@@ -1,5 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -242,35 +243,67 @@ export function Library({ memories, open }: Shared) {
   );
 }
 
+function SourceImage({
+  id,
+  title,
+  attachmentUrl,
+}: {
+  id: string;
+  title: string;
+  attachmentUrl: CloudLibrary['attachmentUrl'];
+}) {
+  const [uri, setUri] = useState('');
+  useEffect(() => {
+    let active = true;
+    attachmentUrl(id)
+      .then(url => {
+        if (active) setUri(url);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [id, attachmentUrl]);
+  return uri ? (
+    <Image
+      accessibilityLabel={title}
+      source={{ uri }}
+      resizeMode="contain"
+      style={style.sourceImage}
+    />
+  ) : null;
+}
+
 export function Ask({
   memories,
   ask,
+  attachmentUrl,
   openSource,
 }: {
   memories: Memory[];
   ask: CloudLibrary['ask'];
+  attachmentUrl: CloudLibrary['attachmentUrl'];
   openSource: (id: string) => void;
 }) {
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<
-    { question: string; topic?: string; cloud: CloudAnswer }[]
+    { question: string; topic?: string; cloud?: CloudAnswer; error?: string }[]
   >([]);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
   const sending = useRef(false);
   const messages = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   async function send() {
     const text = question.trim();
     if (!text || sending.current) return;
-    setError('');
+    setQuestion('');
     if (!ask) {
       const local = answerTurn(
         memories,
         turns.map(turn => ({
           question: turn.question,
           topic: turn.topic || turn.question,
-          ids: turn.cloud.sources.map(source => source.id),
+          ids: turn.cloud?.sources.map(source => source.id) || [],
         })),
         text,
       );
@@ -283,6 +316,7 @@ export function Ask({
                 id,
                 title: memory.title,
                 excerpt: excerpt(memory, text),
+                image: !!memory.asset?.mime?.startsWith('image/'),
               },
             ]
           : [];
@@ -300,23 +334,38 @@ export function Ask({
           },
         },
       ]);
-      setQuestion('');
       return;
     }
+    const turnIndex = turns.length;
     sending.current = true;
     setPending(true);
+    setTurns(current => [...current, { question: text }]);
     try {
       const cloud = await ask(
         text,
-        turns.slice(-4).map(turn => ({ question: turn.question })),
+        turns
+          .filter(turn => turn.cloud)
+          .slice(-4)
+          .map(turn => ({
+            question: turn.question,
+            answer: turn.cloud?.answer.slice(0, 3000),
+            sourceIds: turn.cloud?.sources.slice(0, 6).map(source => source.id),
+          })),
       );
-      setTurns(current => [...current, { question: text, cloud }]);
-      setQuestion('');
+      setTurns(current =>
+        current.map((turn, index) =>
+          index === turnIndex ? { ...turn, cloud } : turn,
+        ),
+      );
     } catch (reason) {
-      setError(
+      const error =
         reason instanceof Error
           ? reason.message
-          : 'Could not get an answer. Try again.',
+          : 'Could not get an answer. Try again.';
+      setTurns(current =>
+        current.map((turn, index) =>
+          index === turnIndex ? { ...turn, error } : turn,
+        ),
       );
     } finally {
       sending.current = false;
@@ -335,7 +384,6 @@ export function Ask({
             onPress={() => {
               setTurns([]);
               setQuestion('');
-              setError('');
             }}
           >
             <Text style={style.link}>New chat</Text>
@@ -369,49 +417,66 @@ export function Ask({
                 </Text>
               </View>
               <View style={style.reply}>
-                <Text style={ui.label}>Recallix</Text>
-                {!!turn.cloud && (
-                  <Text selectable style={style.paragraph}>
-                    {turn.cloud.answer}
-                  </Text>
-                )}
                 {turn.cloud?.sources.map(source => (
                   <View key={source.number} style={style.result}>
-                    <Text selectable style={style.paragraph}>
-                      {source.excerpt}
-                    </Text>
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={'Open memory ' + source.title}
                       onPress={() => openSource(source.id)}
                       style={style.source}
                     >
-                      <Text style={style.link} numberOfLines={2}>
-                        {source.number}. {source.title}
+                      <Text style={style.sourceTitle}>
+                        {source.title} [{source.number}]
                       </Text>
                       <Icon name="chevron" size={16} tint={color.green} />
                     </Pressable>
+                    {!!source.image && (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={'Open image ' + source.title}
+                        onPress={() => openSource(source.id)}
+                      >
+                        <SourceImage
+                          id={source.id}
+                          title={source.title}
+                          attachmentUrl={attachmentUrl}
+                        />
+                      </Pressable>
+                    )}
+                    {!!source.excerpt && (
+                      <Text selectable style={style.paragraph}>
+                        {source.excerpt}
+                      </Text>
+                    )}
                   </View>
                 ))}
+                {!!turn.cloud && (
+                  <View style={style.reply}>
+                    <Text style={ui.label}>Recallix</Text>
+                    <Text selectable style={style.answerText}>
+                      {turn.cloud.answer}
+                    </Text>
+                  </View>
+                )}
+                {!turn.cloud && (
+                  <Text
+                    accessibilityLiveRegion="polite"
+                    style={style.paragraph}
+                  >
+                    {turn.error || 'Searching your memories…'}
+                  </Text>
+                )}
               </View>
             </View>
           );
         })}
       </ScrollView>
-      {(pending || !!error) && (
-        <Text
-          accessibilityLiveRegion="polite"
-          style={[style.paragraph, style.chatStatus]}
-        >
-          {pending ? 'Searching your memories…' : error}
-        </Text>
-      )}
       <View style={style.composer}>
         <TextInput
           accessibilityLabel="Your question"
           placeholder="Ask a question…"
           placeholderTextColor={color.muted}
           value={question}
-          editable={!pending}
           onChangeText={setQuestion}
           onSubmitEditing={send}
           returnKeyType="send"
@@ -424,7 +489,7 @@ export function Ask({
           accessibilityState={{ disabled: pending || !question.trim() }}
           disabled={pending || !question.trim()}
           onPress={send}
-          style={[style.send, !question.trim() && ui.pressed]}
+          style={[style.send, (pending || !question.trim()) && ui.pressed]}
         >
           <Icon name="arrow" tint={color.white} size={20} />
         </Pressable>
@@ -682,7 +747,7 @@ const style = StyleSheet.create({
   },
   questionText: { color: color.white, fontSize: 15, lineHeight: 22 },
   reply: { gap: 8, alignItems: 'stretch' },
-  chatStatus: { paddingHorizontal: 20 },
+  answerText: { fontSize: 15, color: color.ink, lineHeight: 23 },
   composer: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -724,12 +789,19 @@ const style = StyleSheet.create({
     borderWidth: 1,
     borderColor: color.line,
   },
+  sourceImage: {
+    width: '100%',
+    height: 190,
+    borderRadius: 8,
+    backgroundColor: color.bg,
+  },
+  sourceTitle: { flex: 1, fontSize: 15, fontWeight: '700', color: color.ink },
   source: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     gap: 10,
     alignItems: 'center',
-    minHeight: 40,
+    minHeight: 28,
   },
   overdue: { color: color.warning },
 });

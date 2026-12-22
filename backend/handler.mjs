@@ -16,7 +16,12 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { askInput, answerMemory } from './rag.mjs';
+import {
+  askInput,
+  answerMemory,
+  refersToPrevious,
+  answerImage,
+} from './rag.mjs';
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
@@ -86,6 +91,108 @@ async function getMemory(owner, id) {
       }),
     )
   ).Item;
+}
+
+function imageRequest(question) {
+  const match = question
+    .trim()
+    .match(
+      /^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:show|give|find|get|open|display|list|send)(?:\s+me)?\s+(?:(?:the|my|a|an|all|latest|last|recent|most recent|uploaded|saved)\s+)*(images?|photos?|pictures?|screenshots?)(?:\s+(?:(?:that\s+)?i\s+(?:uploaded|saved|added|captured)|from my memories|i have uploaded|please))?[.!?]*$/i,
+    );
+  if (!match) return 0;
+  return /s$/i.test(match[1]) ? 6 : 1;
+}
+
+function allMemoriesRequest(question) {
+  return /^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:show|give|list|display|get|find)(?:\s+me)?\s+(?:(?:all|the|my|saved)\s+)*(?:memories|memory)(?:\s+(?:i\s+(?:have\s+)?saved|saved|that i saved|please))?[.!?]*$/i.test(
+    question.trim(),
+  );
+}
+
+async function savedMemoryPage(owner, cursor) {
+  const page = await db.send(
+    new QueryCommand({
+      TableName: table,
+      KeyConditionExpression: '#owner = :owner',
+      ExpressionAttributeNames: { '#owner': 'owner' },
+      ExpressionAttributeValues: { ':owner': owner },
+      ConsistentRead: true,
+      ScanIndexForward: false,
+      Limit: 100,
+      ...(cursor ? { ExclusiveStartKey: key(owner, cursor) } : {}),
+    }),
+  );
+  const sources = (page.Items || []).map((memory, index) => ({
+    number: index + 1,
+    id: memory.id,
+    title: memory.title,
+    excerpt: (memory.body || memory.url || '').slice(0, 500),
+    ...(memory.asset?.mime?.startsWith('image/') ? { image: true } : {}),
+  }));
+  return {
+    answer: sources.length
+      ? 'Here are your saved memories.'
+      : 'You have no saved memories yet.',
+    sources,
+    listing: true,
+    ...(page.LastEvaluatedKey?.id
+      ? { nextCursor: page.LastEvaluatedKey.id }
+      : {}),
+  };
+}
+
+function asksAboutImage(question) {
+  return (
+    /\b(?:image|photo|picture|screenshot)\b/i.test(question) &&
+    /\b(?:what|which|where|who|when|how|describe|read|explain|identify|recognize|tell|understand|text|written|content|contains?|there)\b/i.test(
+      question,
+    )
+  );
+}
+
+async function savedPhotos(owner, limit) {
+  const photos = [];
+  let cursor;
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table,
+        KeyConditionExpression: '#owner = :owner',
+        FilterExpression: 'begins_with(#asset.#mime, :image)',
+        ExpressionAttributeNames: {
+          '#owner': 'owner',
+          '#asset': 'asset',
+          '#mime': 'mime',
+        },
+        ExpressionAttributeValues: { ':owner': owner, ':image': 'image/' },
+        ConsistentRead: true,
+        ScanIndexForward: false,
+        Limit: 100,
+        ...(cursor ? { ExclusiveStartKey: cursor } : {}),
+      }),
+    );
+    photos.push(...(page.Items || []));
+    cursor = page.LastEvaluatedKey;
+  } while (cursor && photos.length < limit);
+  const sources = photos
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, limit)
+    .map((memory, index) => ({
+      number: index + 1,
+      id: memory.id,
+      title: memory.title,
+      excerpt: memory.body || '',
+      image: true,
+    }));
+  return {
+    answer:
+      sources.length === 0
+        ? 'You have no saved images yet.'
+        : sources.length === 1
+        ? 'Here is your most recent saved image.'
+        : 'Here are your recent saved images.',
+    sources,
+  };
 }
 
 async function deleteAttachment(asset) {
@@ -237,11 +344,38 @@ export async function handler(event) {
           return response(400, {
             message: 'Enter a question up to 500 characters.',
           });
+        if (allMemoriesRequest(request.question))
+          return response(200, await savedMemoryPage(owner, request.cursor));
+        const photoLimit = imageRequest(request.question);
+        if (photoLimit)
+          return response(200, await savedPhotos(owner, photoLimit));
         if (!process.env.GENERATION_MODEL)
           return response(503, {
             message:
               'Answers are unavailable until a Bedrock generation model is configured.',
           });
+        const explicitImage = asksAboutImage(request.question);
+        if (
+          explicitImage ||
+          (request.sourceIds.length && refersToPrevious(request.question))
+        ) {
+          let photo;
+          for (const sourceId of request.sourceIds) {
+            const candidate = await getMemory(owner, sourceId);
+            if (candidate?.asset?.mime?.startsWith('image/')) {
+              photo = candidate;
+              break;
+            }
+          }
+          if (!photo && explicitImage) {
+            const latest = await savedPhotos(owner, 1);
+            if (latest.sources.length)
+              photo = await getMemory(owner, latest.sources[0].id);
+            else return response(200, latest);
+          }
+          if (photo)
+            return response(200, await answerImage(owner, request, photo));
+        }
         return response(200, await answerMemory(owner, request, getMemory));
       }
       case 'POST /memories/{id}/reindex': {
@@ -249,7 +383,6 @@ export async function handler(event) {
         if (!memory) return response(404, { message: 'Memory not found.' });
         if (
           memory.indexStatus === 'ready' ||
-          memory.indexStatus === 'limited' ||
           (memory.indexStatus === 'processing' &&
             memory.updatedAt > Date.now() - 40 * 60 * 1000)
         )

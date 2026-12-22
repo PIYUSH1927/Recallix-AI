@@ -5,7 +5,15 @@ import type { Memory } from './memory';
 
 export type CloudAnswer = {
   answer: string;
-  sources: { number: number; id: string; title: string; excerpt: string }[];
+  listing?: boolean;
+  nextCursor?: string;
+  sources: {
+    number: number;
+    id: string;
+    title: string;
+    excerpt: string;
+    image?: boolean;
+  }[];
 };
 
 export function cloudLibrary(session: Session) {
@@ -65,8 +73,41 @@ export function cloudLibrary(session: Session) {
   }
 
   return {
-    ask(question: string, history: { question: string }[]) {
-      return request<CloudAnswer>('/ask', 'POST', { question, history });
+    async ask(
+      question: string,
+      history: { question: string; answer?: string; sourceIds?: string[] }[],
+    ) {
+      const result = await request<CloudAnswer>('/ask', 'POST', {
+        question,
+        history,
+      });
+      if (!result.listing) return result;
+      const sources = [...result.sources];
+      let cursor = result.nextCursor;
+      while (cursor) {
+        const page = await request<CloudAnswer>('/ask', 'POST', {
+          question,
+          history,
+          cursor,
+        });
+        sources.push(...page.sources);
+        cursor = page.nextCursor;
+      }
+      const unique = [
+        ...new Map(sources.map(source => [source.id, source])).values(),
+      ];
+      return {
+        answer: unique.length
+          ? 'You have ' +
+            unique.length +
+            (unique.length === 1 ? ' saved memory.' : ' saved memories.')
+          : 'You have no saved memories yet.',
+        sources: unique.map((source, index) => ({
+          ...source,
+          number: index + 1,
+        })),
+        listing: true,
+      };
     },
     get(id: string) {
       return request<Memory>('/memories/' + encodeURIComponent(id));

@@ -452,6 +452,7 @@ function Workspace({
             <Ask
               memories={memories}
               ask={library.ask}
+              attachmentUrl={library.attachmentUrl}
               openSource={id => {
                 library
                   .get(id)
@@ -718,6 +719,7 @@ function Detail({
           </Text>
           {(!memory.indexStatus ||
             memory.indexStatus === 'failed' ||
+            memory.indexStatus === 'limited' ||
             (memory.indexStatus === 'processing' &&
               Date.now() - memory.updatedAt > 40 * 60 * 1000)) && (
             <Action

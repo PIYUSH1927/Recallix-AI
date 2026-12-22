@@ -19,3 +19,13 @@ buildscript {
 }
 
 apply plugin: "com.facebook.react.rootproject"
+
+
+// Keep NitroSound's generated Prefab paths below Windows native-tool limits.
+subprojects {
+    if (name == "react-native-nitro-sound") {
+        plugins.withId("com.android.library") {
+            android.externalNativeBuild.cmake.buildStagingDirectory(rootProject.file(".cxx/nitro-sound"))
+        }
+    }
+}

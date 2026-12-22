@@ -38,7 +38,7 @@ npm run ios
 
 ## Release configuration
 
-The Android release enables R8 code optimization and resource shrinking. All four configured CPU architectures remain in the universal APK. Hermes is enabled on Android and is the default engine for the iOS React Native target.
+The Android release enables R8 code optimization and resource shrinking. All four configured CPU architectures remain in the universal APK. Hermes is enabled on Android and is the default engine for the iOS React Native target. Gradle automatically bundles JavaScript for release. No manual index.android.bundle is needed.
 
 Before generating a signed Android release, create a release keystore and supply the following properties in your local user Gradle properties file (or environment variables):
 
@@ -53,13 +53,27 @@ Keep the keystore and passwords out of source control. Without these values, the
 
 - Sign in with email, create an account, verify your email, or reset a password through **Forgot password?** on the Sign in screen.
 - Home, Memories, Ask, and Timeline use the signed-in account's cloud library. The previous offline library is not read or uploaded automatically.
-- Save a note, URL, receipt, photo, document, or voice recording. Files go to private S3. Small text, Markdown, CSV, and JSON documents get searchable text when imported. Add context manually to media.
+- Save a note, URL, receipt, photo, document, or voice recording. Files go to private S3 and memory details go to DynamoDB. Saving a new memory returns to Home and shows a brief confirmation.
 - On Android, share text, images, PDF documents, or audio to Recallix and review the draft before saving.
-- Ask uses the authenticated backend to retrieve indexed memory passages and generate cited answers with Bedrock. Follow-up questions use recent user questions as context. The conversation stays in memory while the app runs.
+- Ask displays questions immediately, clears the input on send and shows a loading message while retrieving evidence. Bedrock generates concise answers grounded in saved memories, with source titles, excerpts and citations. Follow-ups use recent user questions. Chat stays in memory while the app runs.
+- Ask “Show me the image I uploaded” to retrieve the most recent saved image directly from the account library, even before OCR or vector indexing finishes. Image sources display previews using authenticated, temporary attachment URLs.
 - Pick a reminder date and time. Time defaults to 00:00. The bell counts unread due reminders even when phone notifications are disabled. Phone alerts are scheduled locally when permitted.
-- Profile shows the signed-in identity. Settings shows reminder permissions and the cloud memory count. Sign out removes the saved session and clears the account's view from the app.
+- Profile shows the signed-in identity, memory and reminder counts, and Settings. Settings manages notification permissions. Sign out removes the saved session and clears the account's view from the app.
 
-Saved memories trigger background indexing. Supported images and PDFs are processed by Textract, audio by Transcribe, and text passages by Titan embeddings and S3 Vectors. Open a memory to check its indexing status or index an older memory. Cloud account deletion is a separate integration.
+### Searchable content
+
+| Content | Search and retrieval |
+| --- | --- |
+| Notes, TXT, CSV, JSON, Markdown | Saved and extracted text are indexed by Titan Embeddings. |
+| Images and screenshots | Retrieve the original image directly. Textract OCR indexes visible words when authorized. |
+| PDFs and scanned receipts | Textract extracts visible text when authorized. |
+| Voice recordings | Transcribe converts speech into searchable text when authorized. |
+| Word files and other unsupported formats | The original attachment, title, filename and saved notes are available. File content extraction is not implemented. |
+| Links | Saved URL, title and notes are indexed. External webpages are not fetched. |
+
+If extraction is unavailable, the worker indexes the saved metadata and reports limited indexing. Open the memory to view its status or retry indexing when access is restored. In the current AWS project-based account, Bedrock is available on the Free plan with account authorization. Textract and Transcribe require the Paid plan. [AWS supported services](https://docs.aws.amazon.com/accounts/latest/reference/supported-services-sign-up-new.html)
+
+Recallix uses account-filtered DynamoDB and S3 Vectors queries and verifies ownership before issuing temporary attachment URLs. Cloud account deletion is a separate integration.
 
 ## Checks
 

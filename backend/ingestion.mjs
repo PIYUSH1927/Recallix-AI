@@ -220,34 +220,56 @@ async function processMessage(message) {
     return;
   let extracted = { text: '' };
   if (memory.asset) {
-    const attachment = attachmentKind(memory.asset);
-    if (attachment.kind === 'text') {
-      const object = await s3.send(
-        new GetObjectCommand({
-          Bucket: bucket,
-          Key: memory.asset.key,
-          Range: 'bytes=0-139999',
-        }),
-      );
-      extracted.text = (await object.Body.transformToString()).slice(
-        0,
-        maxText,
-      );
-    } else if (attachment.kind === 'unsupported') {
-      extracted.limited = true;
-    } else if (!message.job) {
-      const job = await startExtraction(memory, attachment);
-      await enqueue({ ...message, job, polls: 0 }, 25);
-      return;
-    } else {
-      const ready = await (attachment.kind === 'ocr'
-        ? readOcr(message.job)
-        : readTranscript(message.job));
-      if (!ready && (message.polls || 0) < 70) {
-        await enqueue({ ...message, polls: (message.polls || 0) + 1 }, 30);
+    try {
+      const attachment = attachmentKind(memory.asset);
+      if (attachment.kind === 'text') {
+        const object = await s3.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: memory.asset.key,
+            Range: 'bytes=0-139999',
+          }),
+        );
+        extracted.text = (await object.Body.transformToString()).slice(
+          0,
+          maxText,
+        );
+      } else if (attachment.kind === 'unsupported') {
+        extracted.limited = true;
+      } else if (!message.job) {
+        const job = await startExtraction(memory, attachment);
+        await enqueue({ ...message, job, polls: 0 }, 25);
         return;
+      } else {
+        const ready = await (attachment.kind === 'ocr'
+          ? readOcr(message.job)
+          : readTranscript(message.job));
+        if (!ready && (message.polls || 0) < 70) {
+          await enqueue({ ...message, polls: (message.polls || 0) + 1 }, 30);
+          return;
+        }
+        extracted = ready || { text: '', limited: true };
       }
-      extracted = ready || { text: '', limited: true };
+    } catch (error) {
+      if (
+        ![
+          'AccessDeniedException',
+          'AccessDenied',
+          'UnauthorizedOperation',
+          'UnsupportedDocumentException',
+          'BadDocumentException',
+          'DocumentTooLargeException',
+          'BadRequestException',
+          'InvalidS3ObjectException',
+        ].includes(error.name) &&
+        ![401, 403].includes(error.$metadata?.httpStatusCode)
+      )
+        throw error;
+      console.warn(
+        'Attachment extraction unavailable; indexing saved metadata',
+        error.name,
+      );
+      extracted = { text: '', limited: true };
     }
   }
   await indexMemory(memory, extracted.text);

@@ -182,7 +182,7 @@ test('Ask filters by owner, drops stale or foreign results and returns verified 
             owner: 'alice',
             memoryId: 'receipt',
             revision: revisionKey(current),
-            excerpt: 'Paid 250',
+            excerpt: 'Receipt\nPaid 250',
           },
         },
       ],
@@ -193,7 +193,7 @@ test('Ask filters by owner, drops stale or foreign results and returns verified 
     const prompt = JSON.parse(command.input.messages[0].content[0].text);
     assert.deepEqual(
       prompt.evidence.map(source => source.excerpt),
-      ['Paid 250'],
+      ['Receipt\nPaid 250'],
     );
     assert.deepEqual(prompt.previousQuestions, ['My receipt']);
     return {
@@ -221,5 +221,214 @@ test('Ask filters by owner, drops stale or foreign results and returns verified 
     return current;
   });
   assert.equal(answer.sources[0].id, 'receipt');
+  assert.equal(answer.sources[0].excerpt, 'Paid 250');
   assert.equal(answer.answer, 'You paid 250. [1]');
+});
+
+test('an uploaded image remains retrievable even before its content is indexed', async t => {
+  const { handler } = await import('./handler.mjs');
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
+    assert.equal(command.input.ExpressionAttributeValues[':owner'], 'alice');
+    assert.equal(command.input.ExpressionAttributeValues[':image'], 'image/');
+    return {
+      Items: [
+        {
+          owner: 'alice',
+          id: 'picture',
+          title: 'Saved picture',
+          body: '',
+          asset: { mime: 'image/jpeg', name: 'photo.jpg' },
+          createdAt: 5,
+          indexStatus: 'failed',
+        },
+      ],
+    };
+  });
+  const bedrock = t.mock.method(
+    BedrockRuntimeClient.prototype,
+    'send',
+    async () => {
+      throw new Error('A direct image lookup must not require Bedrock');
+    },
+  );
+  const response = await handler({
+    routeKey: 'POST /ask',
+    requestContext: {
+      authorizer: { jwt: { claims: { token_use: 'access', sub: 'alice' } } },
+    },
+    body: JSON.stringify({ question: 'Give me the image I uploaded' }),
+  });
+  assert.equal(response.statusCode, 200);
+  const answer = JSON.parse(response.body);
+  assert.equal(answer.sources[0].id, 'picture');
+  assert.equal(answer.sources[0].image, true);
+  assert.equal(bedrock.mock.callCount(), 0);
+});
+
+test('OCR denial still indexes the image title and filename', async t => {
+  const saved = {
+    ...memory,
+    kind: 'Photo',
+    asset: {
+      mime: 'image/jpeg',
+      name: 'photo.jpg',
+      key: 'users/alice/memories/receipt/blob',
+    },
+  };
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
+    if (command instanceof GetCommand) return { Item: saved };
+    assert.ok(command instanceof UpdateCommand);
+    assert.equal(command.input.ExpressionAttributeValues[':status'], 'limited');
+    return {};
+  });
+  t.mock.method(TextractClient.prototype, 'send', async () => {
+    const error = new Error('OCR access denied');
+    error.name = 'AccessDeniedException';
+    throw error;
+  });
+  const embedding = t.mock.method(
+    BedrockRuntimeClient.prototype,
+    'send',
+    async command => {
+      assert.match(
+        JSON.parse(command.input.body).inputText,
+        /Photo\nphoto\.jpg/,
+      );
+      return embedded;
+    },
+  );
+  t.mock.method(S3VectorsClient.prototype, 'send', async command => {
+    assert.ok(command instanceof PutVectorsCommand);
+    return {};
+  });
+  const result = await worker({
+    Records: [
+      {
+        messageId: 'photo',
+        attributes: { ApproximateReceiveCount: '1' },
+        body: JSON.stringify({
+          action: 'index',
+          memory: { owner: 'alice', id: 'receipt', updatedAt: 2 },
+        }),
+      },
+    ],
+  });
+  assert.deepEqual(result.batchItemFailures, []);
+  assert.equal(embedding.mock.callCount(), 1);
+});
+
+test('a question about the previously displayed image sends that image to Bedrock', async t => {
+  const { handler } = await import('./handler.mjs');
+  const photo = {
+    owner: 'alice',
+    id: 'picture',
+    title: 'Saved picture',
+    body: '',
+    asset: { mime: 'image/png', key: 'users/alice/memories/picture/photo.png' },
+    indexStatus: 'failed',
+  };
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
+    assert.ok(command instanceof GetCommand);
+    assert.deepEqual(command.input.Key, { owner: 'alice', id: 'picture' });
+    return { Item: photo };
+  });
+  t.mock.method(S3VectorsClient.prototype, 'send', async () => {
+    throw Error('Image question must not search unrelated notes');
+  });
+  t.mock.method(BedrockRuntimeClient.prototype, 'send', async command => {
+    const image = command.input.messages[0].content[0].image;
+    assert.equal(image.format, 'png');
+    assert.equal(
+      image.source.s3Location.uri,
+      's3://test-bucket/users/alice/memories/picture/photo.png',
+    );
+    return {
+      output: { message: { content: [{ text: 'A red and blue picture.' }] } },
+    };
+  });
+  const response = await handler({
+    routeKey: 'POST /ask',
+    requestContext: {
+      authorizer: { jwt: { claims: { token_use: 'access', sub: 'alice' } } },
+    },
+    body: JSON.stringify({
+      question: 'What is there in the image uploaded',
+      history: [
+        {
+          question: 'Give me image I uploaded',
+          answer: 'Here is your image.',
+          sourceIds: ['picture'],
+        },
+      ],
+    }),
+  });
+  assert.equal(response.statusCode, 200);
+  const answer = JSON.parse(response.body);
+  assert.equal(answer.answer, 'A red and blue picture.');
+  assert.deepEqual(
+    answer.sources.map(source => source.id),
+    ['picture'],
+  );
+});
+
+test('all memories is a paginated account query, including unindexed items', async t => {
+  const { handler } = await import('./handler.mjs');
+  t.mock.method(BedrockRuntimeClient.prototype, 'send', async () => {
+    throw Error('Listing must not invoke Bedrock');
+  });
+  t.mock.method(DynamoDBDocumentClient.prototype, 'send', async command => {
+    assert.equal(command.input.ExpressionAttributeValues[':owner'], 'alice');
+    if (command.input.ExclusiveStartKey) {
+      assert.deepEqual(command.input.ExclusiveStartKey, {
+        owner: 'alice',
+        id: 'note',
+      });
+      return {
+        Items: [
+          {
+            id: 'old-photo',
+            title: 'Photo',
+            asset: { mime: 'image/jpeg' },
+            indexStatus: 'failed',
+          },
+        ],
+      };
+    }
+    return {
+      Items: [
+        { id: 'note', title: 'Note', body: 'Hello', indexStatus: 'ready' },
+      ],
+      LastEvaluatedKey: { owner: 'alice', id: 'note' },
+    };
+  });
+  const event = {
+    routeKey: 'POST /ask',
+    requestContext: {
+      authorizer: { jwt: { claims: { token_use: 'access', sub: 'alice' } } },
+    },
+  };
+  const first = JSON.parse(
+    (
+      await handler({
+        ...event,
+        body: JSON.stringify({ question: 'Give me all the memories saved' }),
+      })
+    ).body,
+  );
+  assert.equal(first.nextCursor, 'note');
+  assert.equal(first.listing, true);
+  const second = JSON.parse(
+    (
+      await handler({
+        ...event,
+        body: JSON.stringify({
+          question: 'Give me all the memories saved',
+          cursor: first.nextCursor,
+        }),
+      })
+    ).body,
+  );
+  assert.equal(second.sources[0].id, 'old-photo');
+  assert.equal(second.sources[0].image, true);
+  assert.equal(second.nextCursor, undefined);
 });

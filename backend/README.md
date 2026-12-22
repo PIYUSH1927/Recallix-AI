@@ -100,20 +100,26 @@ For an approved cross-region inference profile, use that profile ARN and grant t
 ## 5. AI processing flow
 
 1. Saving or editing a memory writes a revision to DynamoDB. DynamoDB Streams invokes IndexDispatch, which queues a job in SQS.
-2. IndexWorker reads notes and supported text attachments directly. Textract extracts visible text from JPEG, PNG, TIFF and PDF. Transcribe converts supported audio to text. Long-running extraction jobs are polled through delayed queue messages. Saved URLs contribute the URL, title and notes.
-3. Titan Embeddings V2 converts up to 24 overlapping passages per memory into 256-dimensional vectors. S3 Vectors stores the passages with the owner, memory ID and revision.
+2. IndexWorker reads notes and supported text attachments directly. Textract extracts visible text from JPEG, PNG, TIFF and PDF. Transcribe converts supported audio to text. Long-running extraction jobs are polled through delayed queue messages. Saved URLs contribute the URL, title and notes. If extraction is denied or unsupported, the worker indexes saved metadata and marks the memory limited.
+3. Titan Embeddings V2 converts up to 24 overlapping passages per memory into 256-dimensional vectors, including memory type and attachment filename in the embedding input. S3 Vectors stores the passages with the owner, memory ID and revision.
 4. Ask embeds the current question and recent user questions. S3 Vectors retrieves matching passages filtered by the caller's owner ID. The API checks current memory revisions before sending evidence to Nova Lite through Bedrock Converse.
-5. The model generates a grounded response with citations. Recallix validates the returned citations and displays the referenced memories. The Ask conversation is held in the app session. Previous user questions provide follow-up context.
+5. Nova Lite generates a concise answer based on the retrieved evidence, treating short phrases as memory searches. Recallix validates citations and displays source titles, excerpts and image previews before the answer. The Ask conversation is held in the app session. Previous user questions provide follow-up context.
+6. Explicit image-retrieval requests such as “Show me the image I uploaded” query the authenticated owner's image memories directly in DynamoDB. They can return existing images even if OCR or semantic indexing has failed. Singular requests return the most recent saved image; plural requests return up to six recent images. The app obtains temporary signed attachment URLs through the authenticated API.
 
-Unsupported attachments are indexed from their saved title and notes. Partial extraction can show a limited indexing status. The current link pipeline indexes saved text and URL; it does not download the linked webpage.
+Unsupported attachments, including Word documents, are indexed from their saved title, filename and notes. Partial or denied extraction can show a limited indexing status. Limited memories can be reindexed after service access is restored. The current link pipeline indexes saved text and URL; it does not download the linked webpage.
+
+AWS project-based Free plans include Bedrock subject to authorization. Textract and Transcribe require a Paid plan. Direct image retrieval and metadata indexing work independently of OCR access. [AWS supported services](https://docs.aws.amazon.com/accounts/latest/reference/supported-services-sign-up-new.html)
 
 ## 6. Verify and update
 
-- Save a note, screenshot, PDF and voice recording. Wait for each indexing status to become ready. Use **Index this memory** on failed or older memories when available.
+- Save a note, screenshot, PDF and voice recording. Check the indexing status. Ready indicates successful processing and limited indicates searchable metadata or partial extraction. Use **Index this memory** on failed, limited or older memories when available.
+- Ask “Show me the image I uploaded” and confirm that the saved image preview opens. Repeat with a separate account to verify that images are isolated.
 - Ask questions about the saved text and speech, open cited memories and test follow-ups. Test a question without matching evidence.
 - Edit or delete a cited memory and verify the old revision stops appearing. Repeat the query in a separate account to test isolation.
 - Test Cognito login, reset and logout, file uploads and downloads, and reminder notifications in the app.
 
 After backend code changes, rerun `sam build` and the same guided deploy command with the model ARN and correct stack/profile/region. Review the change set. Refresh `aws-config.json` if stack outputs change.
+
+The existing Sydney stack has Nova Lite configured. The latest Ask and indexing fixes were deployed directly to MemoryApi and IndexWorker after CloudFormation rejected the CLI update. Keep the current source and SAM configuration as the deployment baseline. The next successful SAM deployment should reconcile the function code with the stack.
 
 For debugging check CloudFormation Events, then the MemoryApi, IndexDispatch and IndexWorker Lambda logs in CloudWatch. Check the SQS failed-job queue for exhausted indexing jobs. Monitor AWS billing and stored data. The template retains the attachment bucket, DynamoDB table and vector bucket/index on stack deletion, so inspect these separately before removing resources.
